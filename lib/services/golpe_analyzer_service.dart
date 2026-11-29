@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import 'user_session_service.dart';
 
@@ -25,10 +26,9 @@ class ResultadoDetalhado {
 }
 
 class GolpeAnalyzerService {
-  static final String _apiKey = const bool.hasEnvironment('GEMINI_API_KEY')
-      ? const String.fromEnvironment('GEMINI_API_KEY')
-      : utf8.decode(base64.decode('QVEuQWI4Uk42TG5YX0t0WDg2S3dKbXZBT2hQUml6YXBUbmlOZ09NY3hsU202R3lYSE42WkE='));
-  static const String _model = 'gemini-3.5-flash-lite';
+  static final String _apiKey = dotenv.env['GEMINI_API_KEY'] ?? '';
+  // gemini-3.8-flash suporta texto e imagem (multimodal) no plano gratuito
+  static const String _model = 'gemini-3.8-flash';
   static const String _baseUrl =
       'https://generativelanguage.googleapis.com/v1beta/models/$_model:generateContent';
 

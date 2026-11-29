@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 #  PROTEGER+ - Watchdog & Startup Automático
 #  Mantém MySQL (com auto-reparo Aria), Apache e Cloudflare
 #  Quick Tunnel funcionando e publica api_endpoint.json
