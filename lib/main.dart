@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
+// flutter_dotenv removido — a chave Gemini agora fica no servidor PHP (gemini_proxy.php)
 import 'views/initial_view.dart';
 import 'app_theme_manager.dart';
 import 'services/reminder_service.dart';
@@ -17,7 +17,6 @@ import 'services/user_session_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await dotenv.load(fileName: '.env');
   
   // Calibra o fuso horário com o timezone real do aparelho
   tz.initializeTimeZones();

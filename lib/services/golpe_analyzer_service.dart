@@ -1,8 +1,8 @@
-import 'dart:io';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
+import 'api_config.dart';
 import 'user_session_service.dart';
 
 /// Resultado da análise da IA / Heurística
@@ -26,12 +26,6 @@ class ResultadoDetalhado {
 }
 
 class GolpeAnalyzerService {
-  static final String _apiKey = dotenv.env['GEMINI_API_KEY'] ?? '';
-  // gemini-3.8-flash suporta texto e imagem (multimodal) no plano gratuito
-  static const String _model = 'gemini-3.8-flash';
-  static const String _baseUrl =
-      'https://generativelanguage.googleapis.com/v1beta/models/$_model:generateContent';
-
   /// Lista de encurtadores de URL conhecidos
   static const List<String> _encurtadoresConhecidos = [
     'bit.ly',
@@ -159,13 +153,11 @@ class GolpeAnalyzerService {
       final host = uri.host.toLowerCase();
       final scheme = uri.scheme.toLowerCase();
 
-      // Check HTTPS
       if (scheme == 'http') {
         isMissingHttps = true;
         alertas.add('O site não utiliza conexão segura (HTTP em vez de HTTPS).');
       }
 
-      // Check URL Shortener
       for (final shortener in _encurtadoresConhecidos) {
         if (host == shortener || host.endsWith('.$shortener')) {
           isShortened = true;
@@ -174,14 +166,12 @@ class GolpeAnalyzerService {
         }
       }
 
-      // Check IP Hostname
       final ipRegExp = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$');
       if (ipRegExp.hasMatch(host)) {
         isIpHost = true;
         alertas.add('O link utiliza um endereço numérico de IP diretamente.');
       }
 
-      // Check Suspicious TLD
       for (final tld in _tldsSuspeitos) {
         if (host.endsWith(tld)) {
           isSuspiciousTld = true;
@@ -190,7 +180,6 @@ class GolpeAnalyzerService {
         }
       }
 
-      // Check Official Domain Match
       for (final official in _dominiosOficiais) {
         if (host == official || host.endsWith('.$official')) {
           isOfficialDomain = true;
@@ -198,7 +187,6 @@ class GolpeAnalyzerService {
         }
       }
 
-      // Check Brand Impersonation if not official
       if (!isOfficialDomain) {
         for (final marca in _marcasSensives) {
           if (host.contains(marca)) {
@@ -235,7 +223,6 @@ class GolpeAnalyzerService {
         alertasEncontrados: ['Canal oficial verificado.'],
       );
     } else {
-      // Quando não há sinais na heurística, NÃO afirmamos segurança sem a IA
       return ResultadoDetalhado(
         status: ResultadoAnalise.naoFoiPossivelAnalisar,
         explicacao: 'Análise heurística inconclusiva. É necessária a confirmação da inteligência artificial para verificar o link.',
@@ -244,15 +231,18 @@ class GolpeAnalyzerService {
     }
   }
 
-  /// Faz a chamada HTTP para a API Gemini
-  static Future<http.Response> _postComRetry(String body, {int maxRetries = 2}) async {
+  /// Faz a chamada HTTP para o proxy seguro do servidor
+  static Future<http.Response> _postProxy(Map<String, dynamic> body, {int maxRetries = 2}) async {
     for (int tentativa = 0; tentativa < maxRetries; tentativa++) {
       try {
+        final proxyUrl = await ApiConfig.instance.findWorkingBaseUrl();
+        final url = '$proxyUrl/gemini_proxy.php';
+        debugPrint('[GolpeAnalyzerService] Chamando proxy: $url');
         final response = await http.post(
-          Uri.parse('$_baseUrl?key=$_apiKey'),
+          Uri.parse(url),
           headers: {'Content-Type': 'application/json'},
-          body: body,
-        ).timeout(const Duration(seconds: 30));
+          body: jsonEncode(body),
+        ).timeout(const Duration(seconds: 35));
 
         if (response.statusCode == 429 && tentativa < maxRetries - 1) {
           debugPrint('[GolpeAnalyzerService] Erro 429 (Muitas requisições). Aguardando retry...');
@@ -269,7 +259,39 @@ class GolpeAnalyzerService {
     return http.Response('{"error": "timeout"}', 500);
   }
 
-  /// Analisa um link/URL para detectar golpes usando IA Gemini
+  /// Converte status retornado pelo servidor para enum local
+  static ResultadoAnalise _statusFromString(String s) {
+    switch (s.toUpperCase()) {
+      case 'SEGURO':
+        return ResultadoAnalise.seguro;
+      case 'SUSPEITO':
+        return ResultadoAnalise.suspeito;
+      case 'GOLPE':
+      case 'NAO_SEGURO':
+        return ResultadoAnalise.naoSeguro;
+      default:
+        return ResultadoAnalise.naoFoiPossivelAnalisar;
+    }
+  }
+
+  /// Trata falha de IA para links: se a heurística local já acusou perigo, avisa o perigo.
+  static ResultadoDetalhado _tratarFalhaOuHeuristica(ResultadoDetalhado local, String motivoFalha) {
+    if (local.status == ResultadoAnalise.naoSeguro || local.status == ResultadoAnalise.suspeito) {
+      return ResultadoDetalhado(
+        status: local.status,
+        explicacao: '${local.explicacao} (Aviso: A verificação online falhou, mas identificamos esses riscos localmente).',
+        alertasEncontrados: local.alertasEncontrados,
+      );
+    }
+
+    return ResultadoDetalhado(
+      status: ResultadoAnalise.naoFoiPossivelAnalisar,
+      explicacao: '$motivoFalha Por segurança, evite clicar neste link ou fornecer qualquer informação pessoal.',
+      alertasEncontrados: ['Análise online não pôde ser concluída.'],
+    );
+  }
+
+  /// Analisa um link/URL para detectar golpes usando IA Gemini (via proxy do servidor)
   static Future<ResultadoDetalhado> analisarLink(String rawUrl) async {
     final urlLimpa = rawUrl.trim();
     if (urlLimpa.isEmpty) {
@@ -291,20 +313,6 @@ class GolpeAnalyzerService {
 
     // Heurística local prévia
     final analiseLocal = analisarHeuristicaUrl(urlValidada);
-
-    // Se a chave não estiver configurada
-    if (_apiKey.isEmpty || _apiKey == 'COLE_SUA_CHAVE_AQUI') {
-      debugPrint('[GolpeAnalyzerService] Chave da API Gemini não configurada.');
-      if (analiseLocal.status == ResultadoAnalise.naoSeguro ||
-          analiseLocal.status == ResultadoAnalise.suspeito) {
-        return analiseLocal;
-      }
-      return ResultadoDetalhado(
-        status: ResultadoAnalise.naoFoiPossivelAnalisar,
-        explicacao: 'Não foi possível analisar o link online porque a chave do serviço de inteligência artificial não foi configurada.',
-        alertasEncontrados: ['Serviço de IA não configurado.'],
-      );
-    }
 
     final currentUserName = UserSessionService.instance.currentUser.name.trim();
     final nameInstruction = currentUserName.isNotEmpty
@@ -333,92 +341,64 @@ EXPLICACAO: [Explique em 1 a 2 frases simples, acolhedoras e diretas. NUNCA use 
 ALERTAS: [Liste de 1 a 3 motivos curtos separados por vírgula, ou 'Nenhum' se seguro]
 ''';
 
-    debugPrint('[GolpeAnalyzerService] Enviando link para IA Gemini: $urlValidada');
+    debugPrint('[GolpeAnalyzerService] Enviando link para proxy do servidor: $urlValidada');
 
     try {
-      final body = jsonEncode({
-        'contents': [
-          {
-            'parts': [
-              {'text': prompt}
-            ]
-          }
-        ],
-        'generationConfig': {
-          'temperature': 0.1,
-          'maxOutputTokens': 250,
-        }
-      });
-
-      final response = await _postComRetry(body);
-      debugPrint('[GolpeAnalyzerService] Resposta HTTP da IA: ${response.statusCode}');
+      final response = await _postProxy({'tipo': 'link', 'prompt': prompt});
+      debugPrint('[GolpeAnalyzerService] Resposta do proxy: ${response.statusCode}');
 
       if (response.statusCode == 200) {
-        final json = jsonDecode(response.body);
-        final texto = json['candidates']?[0]?['content']?['parts']?[0]?['text'] ?? '';
-        debugPrint('[GolpeAnalyzerService] Texto da resposta da IA: $texto');
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        if (json['sucesso'] == true) {
+          final statusIa = _statusFromString(json['status']?.toString() ?? '');
+          final explicacao = json['explicacao']?.toString() ?? '';
+          final alertasIa = (json['alertas'] as List?)
+                  ?.map((e) => e.toString())
+                  .where((e) => e.trim().isNotEmpty)
+                  .toList() ??
+              <String>[];
 
-        if (texto.toString().trim().isEmpty) {
-          debugPrint('[GolpeAnalyzerService] Resposta da IA veio vazia.');
-          return _tratarFalhaOuHeuristica(analiseLocal, 'A resposta da inteligência artificial veio vazia.');
+          ResultadoAnalise statusFinal = statusIa;
+          final alertasUnicos = <String>{
+            ...alertasIa,
+            ...analiseLocal.alertasEncontrados.where((a) => !a.contains('Aguardando')),
+          }.toList();
+
+          if (analiseLocal.status == ResultadoAnalise.naoSeguro) {
+            statusFinal = ResultadoAnalise.naoSeguro;
+          } else if (analiseLocal.status == ResultadoAnalise.suspeito && statusFinal == ResultadoAnalise.seguro) {
+            statusFinal = ResultadoAnalise.suspeito;
+          }
+
+          return ResultadoDetalhado(
+            status: statusFinal,
+            explicacao: _sanitizarSaudacao(explicacao, currentUserName),
+            alertasEncontrados: alertasUnicos,
+          );
+        } else {
+          debugPrint('[GolpeAnalyzerService] Proxy retornou erro: ${json['erro']}');
+          return _tratarFalhaOuHeuristica(
+            analiseLocal,
+            'Serviço de análise temporariamente indisponível (código ${response.statusCode}).',
+          );
         }
-
-        final resultadoIa = _parsearResposta(texto);
-
-        // Se a heurística local detectou risco alto e a IA foi ingênua, priorizamos a segurança
-        ResultadoAnalise statusFinal = resultadoIa.status;
-        final alertasUnicos = <String>{
-          ...resultadoIa.alertasEncontrados,
-          ...analiseLocal.alertasEncontrados.where((a) => !a.contains('Aguardando')),
-        }.toList();
-
-        if (analiseLocal.status == ResultadoAnalise.naoSeguro) {
-          statusFinal = ResultadoAnalise.naoSeguro;
-        } else if (analiseLocal.status == ResultadoAnalise.suspeito && statusFinal == ResultadoAnalise.seguro) {
-          statusFinal = ResultadoAnalise.suspeito;
-        }
-
-        return ResultadoDetalhado(
-          status: statusFinal,
-          explicacao: resultadoIa.explicacao,
-          alertasEncontrados: alertasUnicos,
-        );
       } else {
-        debugPrint('[GolpeAnalyzerService] Erro na API Gemini: ${response.statusCode} - ${response.body}');
+        debugPrint('[GolpeAnalyzerService] Proxy retornou HTTP ${response.statusCode}: ${response.body}');
         return _tratarFalhaOuHeuristica(
           analiseLocal,
           'Serviço de análise temporariamente indisponível (código ${response.statusCode}).',
         );
       }
     } catch (e) {
-      debugPrint('[GolpeAnalyzerService] Exceção ao chamar IA: $e');
+      debugPrint('[GolpeAnalyzerService] Exceção ao chamar proxy: $e');
       return _tratarFalhaOuHeuristica(
         analiseLocal,
-        'Não foi possível conectar ao serviço de inteligência artificial. Verifique sua conexão com a internet.',
+        'Não foi possível conectar ao serviço de análise. Verifique sua conexão com a internet.',
       );
     }
   }
 
-  /// Trata falha de IA para links: se a heurística local já acusou perigo, avisa o perigo. Se não, NUNCA diz que é seguro.
-  static ResultadoDetalhado _tratarFalhaOuHeuristica(ResultadoDetalhado local, String motivoFalha) {
-    if (local.status == ResultadoAnalise.naoSeguro || local.status == ResultadoAnalise.suspeito) {
-      return ResultadoDetalhado(
-        status: local.status,
-        explicacao: '${local.explicacao} (Aviso: A verificação online falhou, mas identificamos esses riscos localmente).',
-        alertasEncontrados: local.alertasEncontrados,
-      );
-    }
-
-    return ResultadoDetalhado(
-      status: ResultadoAnalise.naoFoiPossivelAnalisar,
-      explicacao: '$motivoFalha Por segurança, evite clicar neste link ou fornecer qualquer informação pessoal.',
-      alertasEncontrados: ['Análise online não pôde ser concluída.'],
-    );
-  }
-
-  /// Analisa uma imagem (print/screenshot) para detectar golpes usando IA Gemini Multimodal
-  /// Analisa uma imagem (print/screenshot) para detectar golpes usando IA Gemini Multimodal.
-  /// Suporta [Uint8List] (Web e memória), [File] (Mobile/Desktop) ou [XFile] (ImagePicker).
+  /// Analisa uma imagem (print/screenshot) para detectar golpes usando IA Gemini (via proxy).
   static Future<ResultadoDetalhado> analisarImagem(
     dynamic imagem, {
     String? nomeArquivo,
@@ -477,14 +457,6 @@ ALERTAS: [Liste de 1 a 3 motivos curtos separados por vírgula, ou 'Nenhum' se s
       );
     }
 
-    if (_apiKey.isEmpty || _apiKey == 'COLE_SUA_CHAVE_AQUI') {
-      return ResultadoDetalhado(
-        status: ResultadoAnalise.naoFoiPossivelAnalisar,
-        explicacao: 'Não foi possível analisar a imagem porque a chave do serviço de inteligência artificial não foi configurada.',
-        alertasEncontrados: ['Chave da IA não configurada.'],
-      );
-    }
-
     final currentUserName = UserSessionService.instance.currentUser.name.trim();
     final nameInstruction = currentUserName.isNotEmpty
         ? "INSTRUÇÃO CRÍTICA DE IDENTIDADE: A pessoa que está usando este aplicativo chama-se '$currentUserName'. Dirija-se a ela exclusivamente como '$currentUserName' ou de forma acolhedora e direta (sem inventar outros nomes). NUNCA invente nomes como 'Dona Maria', 'Seu João', 'Dona Francisca' e NUNCA chame a pessoa por nenhum nome que apareça dentro do print, recibo ou mensagem analisada."
@@ -520,46 +492,37 @@ ALERTAS: [Liste de 1 a 3 motivos curtos observados, ou 'Nenhum' se seguro ou inc
       final base64Image = base64Encode(bytes);
       final mimeFinal = tipoMime ?? _getMimeType(nome);
 
-      final body = jsonEncode({
-        'contents': [
-          {
-            'parts': [
-              {'text': prompt},
-              {
-                'inline_data': {
-                  'mime_type': mimeFinal,
-                  'data': base64Image,
-                }
-              }
-            ]
-          }
-        ],
-        'generationConfig': {
-          'temperature': 0.1,
-          'maxOutputTokens': 300,
-        }
+      final response = await _postProxy({
+        'tipo': 'imagem',
+        'prompt': prompt,
+        'imagem_base64': base64Image,
+        'mime_type': mimeFinal,
       });
 
-      debugPrint('[GolpeAnalyzerService] Enviando imagem para IA Gemini...');
-      final response = await _postComRetry(body);
-      debugPrint('[GolpeAnalyzerService] Resposta HTTP da imagem: ${response.statusCode}');
+      debugPrint('[GolpeAnalyzerService] Resposta do proxy para imagem: ${response.statusCode}');
 
       if (response.statusCode == 200) {
-        final json = jsonDecode(response.body);
-        final texto = json['candidates']?[0]?['content']?['parts']?[0]?['text'] ?? '';
-        debugPrint('[GolpeAnalyzerService] Texto da resposta da imagem:\n$texto');
-
-        if (texto.toString().trim().isEmpty) {
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        if (json['sucesso'] == true) {
+          return ResultadoDetalhado(
+            status: _statusFromString(json['status']?.toString() ?? ''),
+            explicacao: _sanitizarSaudacao(json['explicacao']?.toString() ?? '', currentUserName),
+            alertasEncontrados: (json['alertas'] as List?)
+                    ?.map((e) => e.toString())
+                    .where((e) => e.trim().isNotEmpty)
+                    .toList() ??
+                <String>[],
+          );
+        } else {
+          debugPrint('[GolpeAnalyzerService] Proxy retornou erro para imagem: ${json['erro']}');
           return ResultadoDetalhado(
             status: ResultadoAnalise.naoFoiPossivelAnalisar,
-            explicacao: 'A inteligência artificial não retornou resposta para esta imagem. Tente enviar novamente.',
-            alertasEncontrados: ['Resposta da IA vazia.'],
+            explicacao: 'Não foi possível analisar a imagem no momento. Por favor, tente novamente.',
+            alertasEncontrados: ['Indisponibilidade temporária do serviço de análise.'],
           );
         }
-
-        return _parsearResposta(texto);
       } else {
-        debugPrint('[GolpeAnalyzerService] Erro na API para imagem: ${response.statusCode} - ${response.body}');
+        debugPrint('[GolpeAnalyzerService] Proxy retornou HTTP ${response.statusCode} para imagem: ${response.body}');
         return ResultadoDetalhado(
           status: ResultadoAnalise.naoFoiPossivelAnalisar,
           explicacao: 'Não foi possível analisar a imagem no momento (código ${response.statusCode}). Por favor, tente novamente.',
@@ -576,61 +539,9 @@ ALERTAS: [Liste de 1 a 3 motivos curtos observados, ou 'Nenhum' se seguro ou inc
     }
   }
 
-  /// Converte o texto estruturado da resposta da IA para um objeto ResultadoDetalhado
-  static ResultadoDetalhado _parsearResposta(String texto) {
-    ResultadoAnalise status = ResultadoAnalise.naoFoiPossivelAnalisar;
-    String explicacao = '';
-    final List<String> alertas = [];
-
-    final linhas = texto.split('\n');
-    for (final linha in linhas) {
-      final linhaLimpa = linha.trim();
-      if (linhaLimpa.toUpperCase().startsWith('STATUS:')) {
-        final valor = linhaLimpa.replaceFirst(RegExp(r'^STATUS:\s*', caseSensitive: false), '').trim().toUpperCase();
-        if (valor.contains('GOLPE') || valor.contains('NAO_SEGURO') || valor.contains('NÃO_SEGURO')) {
-          status = ResultadoAnalise.naoSeguro;
-        } else if (valor.contains('SUSPEITO')) {
-          status = ResultadoAnalise.suspeito;
-        } else if (valor.contains('SEGURO')) {
-          status = ResultadoAnalise.seguro;
-        } else if (valor.contains('INCONCLUSIVO')) {
-          status = ResultadoAnalise.naoFoiPossivelAnalisar;
-        }
-      } else if (linhaLimpa.toUpperCase().startsWith('EXPLICACAO:') || linhaLimpa.toUpperCase().startsWith('EXPLICAÇÃO:')) {
-        explicacao = linhaLimpa.replaceFirst(RegExp(r'^EXPLICA[CÇ][AÃ]O:\s*', caseSensitive: false), '').trim();
-      } else if (linhaLimpa.toUpperCase().startsWith('ALERTAS:')) {
-        final rawAlertas = linhaLimpa.replaceFirst(RegExp(r'^ALERTAS:\s*', caseSensitive: false), '').trim();
-        if (rawAlertas.isNotEmpty && !rawAlertas.toLowerCase().contains('nenhum')) {
-          final itens = rawAlertas.split(RegExp(r'[,;]'));
-          for (final item in itens) {
-            final limpo = item.trim();
-            if (limpo.isNotEmpty && !limpo.toLowerCase().contains('nenhum')) {
-              alertas.add(limpo);
-            }
-          }
-        }
-      }
-    }
-
-    if (explicacao.isEmpty) {
-      explicacao = texto.replaceAll(RegExp(r'STATUS:.*|ALERTAS:.*', caseSensitive: false), '').trim();
-      if (explicacao.isEmpty) {
-        if (status == ResultadoAnalise.seguro) {
-          explicacao = 'Não foram identificados sinais de golpe neste conteúdo.';
-        } else if (status == ResultadoAnalise.naoSeguro) {
-          explicacao = 'Risco alto de golpe detectado! Recomendamos não interagir com esta mensagem.';
-        } else if (status == ResultadoAnalise.suspeito) {
-          explicacao = 'Foram encontrados elementos suspeitos. Mantenha cautela e não informe senhas.';
-        } else {
-          explicacao = 'Não foi possível chegar a uma conclusão segura sobre este conteúdo.';
-        }
-      }
-    }
-
-    // Sanitização rigorosa contra alucinação de nomes pela IA
-    final currentUserName = UserSessionService.instance.currentUser.name.trim();
+  /// Remove saudações inventadas pela IA que não usem o nome real do usuário
+  static String _sanitizarSaudacao(String explicacao, String currentUserName) {
     final firstName = currentUserName.isNotEmpty ? currentUserName.split(' ').first : '';
-
     final genericGreetingRegex = RegExp(
       r'^(ol[aá]|oi|aten[cç][aã]o|cuidado|prezad[oa]|querid[oa])[\s,]+(dona|seu|sr\.?|sra\.?|senhor[a]?)?[\s,]+[a-zà-ÿ]+[\s,:-]*',
       caseSensitive: false,
@@ -651,12 +562,7 @@ ALERTAS: [Liste de 1 a 3 motivos curtos observados, ou 'Nenhum' se seguro ou inc
         }
       }
     }
-
-    return ResultadoDetalhado(
-      status: status,
-      explicacao: explicacao,
-      alertasEncontrados: alertas,
-    );
+    return explicacao;
   }
 
   static String _getMimeType(String path) {

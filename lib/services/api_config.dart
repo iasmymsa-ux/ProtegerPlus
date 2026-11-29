@@ -190,9 +190,11 @@ class ApiConfig {
   Future<void> setBaseUrl(String url, {bool? manual}) async {
     _baseUrl = normalizeUrl(url);
     final isManual = manual ?? !_baseUrl.contains('.trycloudflare.com');
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_keyCustomBaseUrl, _baseUrl);
-    await prefs.setBool(_keyManualOverride, isManual);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_keyCustomBaseUrl, _baseUrl);
+      await prefs.setBool(_keyManualOverride, isManual);
+    } catch (_) {}
   }
 
   static List<String> get candidateUrls => [
